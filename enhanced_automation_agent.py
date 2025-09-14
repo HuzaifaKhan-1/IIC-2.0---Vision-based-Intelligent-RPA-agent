@@ -94,7 +94,7 @@ class AdvancedOCRModule:
         return text_elements
 
 # -------------------------------
-# Embedding Module
+# Element Embedding Module
 # -------------------------------
 class ElementEmbeddingModule:
     def __init__(self):
@@ -147,8 +147,8 @@ class ElementFinder:
     async def find_clickable_elements(self):
         """Find all clickable elements on the page"""
         clickable_elements = []
-        
-        # Common clickable selectors
+
+        # Common clickable selectors - expanded list
         selectors = [
             'button',
             'a[href]',
@@ -160,7 +160,21 @@ class ElementFinder:
             'span[data-testid]',
             '.btn',
             '.button',
-            '[tabindex="0"]'
+            '[tabindex="0"]',
+            '[role="link"]',
+            'li[role="option"]',
+            'div[role="button"]',
+            'span[role="button"]',
+            '[data-toggle]',
+            '[data-action]',
+            '.clickable',
+            '.link',
+            '.menu-item',
+            '.nav-link',
+            '.tab',
+            'label[for]',
+            '[type="checkbox"]',
+            '[type="radio"]'
         ]
         
         for selector in selectors:
@@ -309,48 +323,82 @@ class VoiceControlledWebAgent:
     async def find_and_click_element(self, instruction):
         """Find and click element based on voice instruction"""
         try:
+            # Clean the instruction to extract the target element
+            click_target = instruction.lower().replace("click on", "").replace("click", "").replace("press", "").replace("tap", "").strip()
+
             # First, try to find clickable elements using DOM
             clickable_elements = await self.element_finder.find_clickable_elements()
-            
+
             if not clickable_elements:
                 self.voice.speak("No clickable elements found on this page.")
                 return False
 
             print(f"Found {len(clickable_elements)} clickable elements")
-            
+            print(f"Looking for: '{click_target}'")
+
             # Extract text from elements for semantic matching
-            element_texts = [elem['text'] for elem in clickable_elements]
-            
+            element_texts = [elem['text'].lower() for elem in clickable_elements]
+
             # Debug: Print all found elements
             print("Available clickable elements:")
             for i, text in enumerate(element_texts):
                 print(f"  {i}: {text}")
-            
-            # Encode instruction and elements
-            instruction_embedding = self.encoder.encode(instruction)
-            element_embeddings = self.embedding.encode_elements_batch(element_texts)
-            
-            # Find best match
-            best_idx, score = self.matcher.match(instruction_embedding, element_embeddings, threshold=0.3)
-            
-            if best_idx is not None:
-                target_element = clickable_elements[best_idx]
+
+            # Try exact/partial text match first (more reliable)
+            best_match_idx = -1
+            best_score = 0
+
+            for i, element_text in enumerate(element_texts):
+                # Check for exact match
+                if click_target in element_text or element_text in click_target:
+                    # Calculate similarity score based on length match
+                    similarity = min(len(click_target), len(element_text)) / max(len(click_target), len(element_text))
+                    if similarity > best_score:
+                        best_score = similarity
+                        best_match_idx = i
+
+            # If no good text match, use semantic matching
+            if best_match_idx == -1 or best_score < 0.5:
+                instruction_embedding = self.encoder.encode(instruction)
+                element_embeddings = self.embedding.encode_elements_batch([elem['text'] for elem in clickable_elements])
+                best_match_idx, semantic_score = self.matcher.match(instruction_embedding, element_embeddings, threshold=0.2)
+                if best_match_idx is not None:
+                    best_score = semantic_score
+
+            if best_match_idx is not None and best_match_idx >= 0:
+                target_element = clickable_elements[best_match_idx]
                 element_text = target_element['text']
-                
-                print(f"Best match: '{element_text}' (score: {score:.3f})")
-                self.voice.speak(f"Clicking on {element_text}")
-                
-                # Click the element
-                await target_element['element'].click()
+
+                print(f"Best match: '{element_text}' (score: {best_score:.3f})")
+                self.voice.speak(f"Clicking {element_text}")
+
+                # Scroll element into view first
+                try:
+                    await target_element['element'].scroll_into_view_if_needed()
+                    await asyncio.sleep(0.5)
+                except:
+                    pass
+
+                # Click the element with force if needed
+                try:
+                    await target_element['element'].click(force=True)
+                except:
+                    # Fallback to coordinate clicking
+                    bbox = target_element['bbox']
+                    center_x = bbox['x'] + bbox['width'] / 2
+                    center_y = bbox['y'] + bbox['height'] / 2
+                    await self.page.mouse.click(center_x, center_y)
+
                 await asyncio.sleep(1)  # Wait for potential page changes
                 return True
             else:
                 # If no good DOM match, try OCR as fallback
+                print("No good DOM match found, trying OCR...")
                 return await self.find_and_click_with_ocr(instruction)
-                
+
         except Exception as e:
             print(f"Error in find_and_click_element: {e}")
-            return False
+            return await self.find_and_click_with_ocr(instruction)
 
     async def find_and_type_in_element(self, instruction, text_to_type):
         """Find input element and type text into it"""
@@ -407,44 +455,65 @@ class VoiceControlledWebAgent:
     async def find_and_click_with_ocr(self, instruction):
         """Fallback method using OCR to find elements"""
         try:
+            # Clean the instruction to get target text
+            click_target = instruction.lower().replace("click on", "").replace("click", "").replace("press", "").replace("tap", "").strip()
+
             # Take screenshot
             screenshot_buffer = await self.take_screenshot()
-            
+
             # Save temporarily for OCR
             temp_path = "temp_screenshot.png"
             with open(temp_path, "wb") as f:
                 f.write(screenshot_buffer.getvalue())
-            
+
             # Extract text with coordinates using OCR
             text_elements = self.ocr.extract_text_with_coordinates(temp_path)
-            
+
             if not text_elements:
                 self.voice.speak("No text elements found on the page.")
                 return False
-            
-            # Encode instruction and text elements
-            instruction_embedding = self.encoder.encode(instruction)
-            element_texts = [elem['text'] for elem in text_elements]
-            element_embeddings = self.embedding.encode_elements_batch(element_texts)
-            
-            # Find best match
-            best_idx, score = self.matcher.match(instruction_embedding, element_embeddings, threshold=0.3)
-            
-            if best_idx is not None:
-                target_element = text_elements[best_idx]
-                element_text = target_element['text']
-                
-                print(f"OCR match: '{element_text}' (score: {score:.3f})")
-                self.voice.speak(f"Clicking on {element_text}")
-                
+
+            print(f"OCR found {len(text_elements)} text elements")
+
+            # Try direct text matching first
+            best_match = None
+            best_score = 0
+
+            for element in text_elements:
+                element_text = element['text'].lower()
+                # Check for partial matches
+                if click_target in element_text or element_text in click_target:
+                    score = min(len(click_target), len(element_text)) / max(len(click_target), len(element_text))
+                    if score > best_score:
+                        best_score = score
+                        best_match = element
+
+            # If no good text match, use semantic matching
+            if not best_match or best_score < 0.5:
+                instruction_embedding = self.encoder.encode(instruction)
+                element_texts = [elem['text'] for elem in text_elements]
+                element_embeddings = self.embedding.encode_elements_batch(element_texts)
+
+                best_idx, semantic_score = self.matcher.match(instruction_embedding, element_embeddings, threshold=0.2)
+
+                if best_idx is not None:
+                    best_match = text_elements[best_idx]
+                    best_score = semantic_score
+
+            if best_match:
+                element_text = best_match['text']
+
+                print(f"OCR match: '{element_text}' (score: {best_score:.3f})")
+                self.voice.speak(f"Clicking {element_text}")
+
                 # Click at the text location
-                await self.page.mouse.click(target_element['center_x'], target_element['center_y'])
+                await self.page.mouse.click(best_match['center_x'], best_match['center_y'])
                 await asyncio.sleep(1)
                 return True
             else:
                 self.voice.speak("Could not find a matching element to click.")
                 return False
-                
+
         except Exception as e:
             print(f"Error in OCR fallback: {e}")
             self.voice.speak("Sorry, I couldn't find that element.")
@@ -457,12 +526,78 @@ class VoiceControlledWebAgent:
             instruction,
             re.IGNORECASE,
         )
+
         if query_match:
             query = query_match.group(1).strip()
-            platform = (query_match.group(3) or "google").lower()
+            specified_platform = query_match.group(3)
 
-            self.voice.speak(f"Searching {platform.capitalize()} for {query}")
+            # Get current URL to detect platform
+            current_url = self.page.url.lower()
 
+            # Determine platform - prioritize current site if no platform specified
+            if specified_platform:
+                platform = specified_platform.lower()
+            elif "youtube.com" in current_url:
+                platform = "youtube"
+            elif "google.com" in current_url:
+                platform = "google"
+            elif "github.com" in current_url:
+                platform = "github"
+            elif "twitter.com" in current_url or "x.com" in current_url:
+                platform = "twitter"
+            elif "reddit.com" in current_url:
+                platform = "reddit"
+            elif "facebook.com" in current_url:
+                platform = "facebook"
+            elif "linkedin.com" in current_url:
+                platform = "linkedin"
+            elif "instagram.com" in current_url:
+                platform = "instagram"
+            else:
+                platform = "google"
+
+            self.voice.speak(f"Searching for {query} on {platform}")
+
+            # Platform-specific search handling
+            if platform == "youtube" and "youtube.com" in current_url:
+                # Search within YouTube if already on YouTube
+                try:
+                    # Try multiple YouTube search selectors
+                    search_selectors = [
+                        "input#search",
+                        "input[id='search']",
+                        "input[name='search_query']",
+                        "input[placeholder*='Search']",
+                        "#search-input input",
+                        "form[role='search'] input"
+                    ]
+
+                    search_box = None
+                    for selector in search_selectors:
+                        try:
+                            search_box = await self.page.wait_for_selector(selector, timeout=2000)
+                            if search_box:
+                                break
+                        except:
+                            continue
+
+                    if search_box:
+                        await search_box.click()
+                        await search_box.fill("")
+                        await search_box.type(query)
+                        await search_box.press("Enter")
+                        return True
+                    else:
+                        # Fallback to clicking search icon
+                        await self.find_and_click_element("search")
+                        await asyncio.sleep(1)
+                        await self.page.keyboard.type(query)
+                        await self.page.keyboard.press("Enter")
+                        return True
+                except Exception as e:
+                    print(f"YouTube search error: {e}")
+
+            # Default search URLs for when navigating to new platforms
             search_urls = {
                 "google": ("https://www.google.com/search?q={}", "input[name='q']"),
                 "youtube": ("https://www.youtube.com/results?search_query={}", "input#search"),
@@ -502,121 +637,116 @@ class VoiceControlledWebAgent:
 
     async def run(self):
         await self.setup_browser()
-        self.voice.speak("Agent online. Say commands like 'open YouTube', 'search cats on Google', or 'click on sign in button'.")
+        self.voice.speak("Agent online and listening continuously. Say commands like 'open YouTube', 'search cats', or 'click on sign in button'. Say 'stop agent' to quit.")
+
+        listening_continuously = True
 
         while True:
             command = self.voice.listen()
             if not command:
                 continue
 
-            # Case 1: Wake word + instruction
-            if self.voice.detect_wake_word(command):
-                instruction = command.replace(self.voice.wake_word, "").strip()
-                if not instruction:
-                    self.voice.speak("Yes, I'm listening.")
-                    instruction = self.voice.listen()
-                if not instruction:
-                    continue
-            else:
-                # Case 2: No wake word, process directly
-                instruction = command.strip()
+            instruction = command.strip()
 
-            if "exit" in instruction or "quit" in instruction or "stop" in instruction:
-                self.voice.speak("Shutting down. Goodbye.")
+            # Check for stop command first
+            if "stop agent" in instruction.lower() or "quit agent" in instruction.lower() or "exit agent" in instruction.lower():
+                self.voice.speak("Agent stopped. Goodbye.")
                 await self.browser.close()
                 break
 
-            # Handle searches
-            if await self.handle_search(instruction):
-                continue
+            # Process any command directly (continuous mode)
+            if instruction:
+                # Handle searches
+                if await self.handle_search(instruction):
+                    continue
 
-            # Handle open site
-            url = self.extract_url_from_instruction(instruction)
-            if url:
-                self.voice.speak(f"Opening {url}")
-                await self.page.goto(url)
-                continue
+                # Handle open site
+                url = self.extract_url_from_instruction(instruction)
+                if url:
+                    self.voice.speak(f"Opening {url}")
+                    await self.page.goto(url)
+                    continue
 
-            # Handle scroll commands
-            if "scroll down" in instruction or "scroll page down" in instruction:
-                await self.page.mouse.wheel(0, 500)
-                self.voice.speak("Scrolled down.")
-                continue
-            if "scroll up" in instruction or "scroll page up" in instruction:
-                await self.page.mouse.wheel(0, -500)
-                self.voice.speak("Scrolled up.")
-                continue
+                # Handle scroll commands
+                if "scroll down" in instruction or "scroll page down" in instruction:
+                    await self.page.mouse.wheel(0, 500)
+                    self.voice.speak("Scrolled down.")
+                    continue
+                if "scroll up" in instruction or "scroll page up" in instruction:
+                    await self.page.mouse.wheel(0, -500)
+                    self.voice.speak("Scrolled up.")
+                    continue
 
-            # Handle reload
-            if "reload" in instruction or "refresh" in instruction:
-                await self.page.reload()
-                self.voice.speak("Page reloaded.")
-                continue
+                # Handle reload
+                if "reload" in instruction or "refresh" in instruction:
+                    await self.page.reload()
+                    self.voice.speak("Page reloaded.")
+                    continue
 
-            # Handle back/forward navigation
-            if "go back" in instruction or "navigate back" in instruction:
-                await self.page.go_back()
-                self.voice.speak("Navigated back.")
-                continue
-            if "go forward" in instruction or "navigate forward" in instruction:
-                await self.page.go_forward()
-                self.voice.speak("Navigated forward.")
-                continue
+                # Handle back/forward navigation
+                if "go back" in instruction or "navigate back" in instruction:
+                    await self.page.go_back()
+                    self.voice.speak("Navigated back.")
+                    continue
+                if "go forward" in instruction or "navigate forward" in instruction:
+                    await self.page.go_forward()
+                    self.voice.speak("Navigated forward.")
+                    continue
 
-            # Handle typing into input fields (enhanced)
-            if " in " in instruction and self.is_type_command(instruction):
-                # Extract what to type and where
-                parts = instruction.split(" in ")
-                if len(parts) >= 2:
-                    text_part = parts[0].strip()
-                    target_field = " in ".join(parts[1:]).strip()  # Handle multiple "in" words
-                    
-                    # Extract the actual text to type
+                # Handle typing into input fields (enhanced)
+                if " in " in instruction and self.is_type_command(instruction):
+                    # Extract what to type and where
+                    parts = instruction.split(" in ")
+                    if len(parts) >= 2:
+                        text_part = parts[0].strip()
+                        target_field = " in ".join(parts[1:]).strip()  # Handle multiple "in" words
+
+                        # Extract the actual text to type
+                        for keyword in ['type', 'enter', 'input', 'write', 'fill']:
+                            text_part = text_part.replace(keyword, "").strip()
+
+                        if text_part and target_field:
+                            success = await self.find_and_type_in_element(target_field, text_part)
+                            if success:
+                                self.voice.speak(f"Typed {text_part}")
+                            else:
+                                self.voice.speak("Could not find the input field.")
+                    continue
+
+                # Handle click commands
+                if self.is_click_command(instruction):
+                    success = await self.find_and_click_element(instruction)
+                    if not success:
+                        self.voice.speak("I couldn't find that element. Try being more specific.")
+                    continue
+
+                # Handle simple typing (when no target field is specified)
+                if self.is_type_command(instruction):
+                    text_to_type = instruction
                     for keyword in ['type', 'enter', 'input', 'write', 'fill']:
-                        text_part = text_part.replace(keyword, "").strip()
-                    
-                    if text_part and target_field:
-                        success = await self.find_and_type_in_element(target_field, text_part)
-                        if success:
-                            self.voice.speak(f"Typed {text_part}")
-                        else:
-                            self.voice.speak("Could not find the input field.")
-                continue
+                        text_to_type = text_to_type.replace(keyword, "").strip()
 
-            # Handle click commands
-            if self.is_click_command(instruction):
-                success = await self.find_and_click_element(instruction)
-                if not success:
-                    self.voice.speak("I couldn't find that element. Try being more specific.")
-                continue
+                    if text_to_type:
+                        await self.page.keyboard.type(text_to_type)
+                        self.voice.speak(f"Typed {text_to_type}")
+                    continue
 
-            # Handle simple typing (when no target field is specified)
-            if self.is_type_command(instruction):
-                text_to_type = instruction
-                for keyword in ['type', 'enter', 'input', 'write', 'fill']:
-                    text_to_type = text_to_type.replace(keyword, "").strip()
-                
-                if text_to_type:
-                    await self.page.keyboard.type(text_to_type)
-                    self.voice.speak(f"Typed {text_to_type}")
-                continue
+                # Handle keyboard shortcuts
+                if "press enter" in instruction:
+                    await self.page.keyboard.press("Enter")
+                    self.voice.speak("Pressed Enter.")
+                    continue
+                if "press tab" in instruction:
+                    await self.page.keyboard.press("Tab")
+                    self.voice.speak("Pressed Tab.")
+                    continue
+                if "press escape" in instruction:
+                    await self.page.keyboard.press("Escape")
+                    self.voice.speak("Pressed Escape.")
+                    continue
 
-            # Handle keyboard shortcuts
-            if "press enter" in instruction:
-                await self.page.keyboard.press("Enter")
-                self.voice.speak("Pressed Enter.")
-                continue
-            if "press tab" in instruction:
-                await self.page.keyboard.press("Tab")
-                self.voice.speak("Pressed Tab.")
-                continue
-            if "press escape" in instruction:
-                await self.page.keyboard.press("Escape")
-                self.voice.speak("Pressed Escape.")
-                continue
-
-            # Fallback
-            self.voice.speak(f"I heard: {instruction}. Try commands like 'click on button name', 'open website', 'search something', or 'type text in field'.")
+                # Fallback
+                self.voice.speak(f"I heard: {instruction}. Try commands like 'click on button name', 'open website', 'search something', or 'type text in field'.")
 
     def extract_url_from_instruction(self, instruction):
         """Detects which site to open"""
